@@ -52,6 +52,12 @@ BASELINE_VERSION = 2
 LAST_RUN_MARKER = os.path.join(BASELINE_DIR, ".last-refresh-v2")
 STALE_WARN_DAYS = 7
 
+# Content-age gate for the IOC feed, kept at the rule-pack feed's own cap
+# (rulepack_feed.FRESHNESS_MAX_DAYS) so both intelligence channels answer to one
+# definition of "stale". The marker above cannot cover this: it records that the
+# refresher RAN, not that what it fetched has moved.
+STALE_IOC_CONTENT_DAYS = 30
+
 # Mtime gate: re-hash files whose mtime is more than this far in the future.
 # Catches NTP step, restored-from-backup, manual clock changes — anything that
 # could let a stale hash silently pair with disk content the gate would
@@ -85,6 +91,46 @@ ENV_KILL_SWITCH = "REPO_FORENSICS_SESSION_SCAN"
 #  SessionStart latency under 2s.)
 # ========================================================================
 
+def _ioc_content_age_days(ioc_path, now=None):
+    """Age in days of the IOC cache's own `updated` stamp. Returns None when the
+    cache is absent, unreadable, or carries no parseable stamp.
+
+    This is the freshness question the marker mtime cannot answer. A feed that
+    is fetched successfully every day but never republished upstream keeps the
+    marker fresh indefinitely, so a marker-only check reports healthy while the
+    indicators stand still.
+
+    Silence on a missing or unparseable stamp is deliberate. The cache is
+    Ed25519-verified on load (ioc_manager.get_iocs), so a stripped `updated`
+    cannot survive verification — an absent stamp means a legacy cache, not
+    tampering, and warning on it would only cry wolf.
+    """
+    try:
+        with open(ioc_path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    stamp = data.get("updated", "")
+    if not isinstance(stamp, str) or not stamp:
+        return None
+    import datetime
+    # Accept a trailing 'Z' (UTC), which fromisoformat rejects on older Pythons.
+    iso = stamp[:-1] + "+00:00" if stamp.endswith("Z") else stamp
+    try:
+        if len(stamp) <= 10:
+            stamped = datetime.date.fromisoformat(stamp)
+        else:
+            stamped = datetime.datetime.fromisoformat(iso).date()
+    except ValueError:
+        return None
+    today = (datetime.datetime.fromtimestamp(now, datetime.timezone.utc).date()
+             if now is not None
+             else datetime.datetime.now(datetime.timezone.utc).date())
+    return (today - stamped).days
+
+
 def check_threat_db_freshness():
     """Read-only check; no network calls. Returns a list of ThreatDBWarning
     records. Uses the marker file's mtime (kernel-managed) instead of reading
@@ -96,6 +142,13 @@ def check_threat_db_freshness():
         in over STALE_WARN_DAYS days.
       - "daemon_missing": IOC or KEV cache exists but no refresh marker —
         the background refresher has not completed successfully.
+      - "stale_ioc_content": refreshes are succeeding, but the IOC feed itself
+        has not been republished in over STALE_IOC_CONTENT_DAYS days.
+      - "future_ioc_content": the IOC feed is dated in the future.
+
+    The marker-based kinds and the content-based kinds answer different
+    questions and are reported independently: the first pair says whether the
+    refresher is running, the second says whether what it fetches has moved.
     """
     warnings = []
     # Derive every path from the live BASELINE_DIR so the freshness check has a
@@ -148,6 +201,32 @@ def check_threat_db_freshness():
                 kind="refresh_never_succeeded",
                 detail="caches exist but no successful refresh marker found",
                 remediation="start a new session or run refresh_controller.py ensure --json",
+            ))
+
+    # Content age, checked independently of the marker. Kept outside the block
+    # above on purpose: a missing marker must not suppress it, and a fresh
+    # marker must not vouch for it.
+    #
+    # Unlike the marker check this reads the wall clock, because the stamp is a
+    # date inside signed content rather than a kernel mtime. The future-dated
+    # arm is the corresponding skew guard, matching the tolerance the rule-pack
+    # feed already applies to its own `generated` stamp.
+    content_age = _ioc_content_age_days(ioc_path)
+    if content_age is not None:
+        if content_age < -1:
+            warnings.append(ThreatDBWarning(
+                kind="future_ioc_content",
+                detail=f"IOC feed is dated {-content_age} days in the future "
+                       "(clock skew or forgery)",
+                remediation="check the system clock, then run refresh_controller.py status --json",
+            ))
+        elif content_age > STALE_IOC_CONTENT_DAYS:
+            warnings.append(ThreatDBWarning(
+                kind="stale_ioc_content",
+                detail=f"IOC feed last republished {content_age} days ago "
+                       f"(> {STALE_IOC_CONTENT_DAYS}d) — refreshes are succeeding "
+                       "but the indicators are not moving",
+                remediation="treat IOC coverage as shipped-baseline-only until the feed publishes",
             ))
     return warnings
 

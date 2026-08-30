@@ -104,6 +104,102 @@ class TestRefreshThreatDatabases:
         msgs = session_scan.check_threat_db_freshness()
         assert msgs == []
 
+    # --- IOC content age (distinct from the marker checks above) ------------
+    # The marker records that the refresher RAN. These cover the other half:
+    # whether what it fetched has actually moved. A feed that is served
+    # successfully but never republished keeps the marker fresh forever, so
+    # every case below pairs a FRESH marker with the content under test.
+
+    @staticmethod
+    def _ioc_cache(tmp_dir, days_ago=None, stamp=None):
+        """Write an IOC cache dated `days_ago` days back (or a literal stamp)."""
+        if stamp is None and days_ago is not None:
+            stamp = time.strftime("%Y-%m-%d",
+                                  time.gmtime(time.time() - days_ago * 86400))
+        payload = {"version": "0.0.0", "c2_ips": [], "malicious_domains": []}
+        if stamp is not None:
+            payload["updated"] = stamp
+        path = os.path.join(tmp_dir, ".forensics-iocs.json")
+        create_file(path, json.dumps(payload))
+        return path
+
+    def _fresh_marker(self, tmp_dir, monkeypatch):
+        monkeypatch.setattr(session_scan, 'BASELINE_DIR', tmp_dir)
+        marker = os.path.join(tmp_dir, ".last-refresh")
+        monkeypatch.setattr(session_scan, 'LAST_RUN_MARKER', marker)
+        create_file(marker, "")
+        return marker
+
+    def test_stale_ioc_content_warns_despite_fresh_marker(self, tmp_dir, monkeypatch):
+        self._fresh_marker(tmp_dir, monkeypatch)
+        self._ioc_cache(tmp_dir, days_ago=session_scan.STALE_IOC_CONTENT_DAYS + 55)
+        kinds = [m.kind for m in session_scan.check_threat_db_freshness()]
+        assert "stale_ioc_content" in kinds
+        # The marker is fresh, so no marker-based warning may fire — the content
+        # warning has to stand on its own or the two questions have collapsed.
+        assert "stale_marker" not in kinds
+
+    def test_fresh_ioc_content_no_warning(self, tmp_dir, monkeypatch):
+        self._fresh_marker(tmp_dir, monkeypatch)
+        self._ioc_cache(tmp_dir, days_ago=1)
+        assert session_scan.check_threat_db_freshness() == []
+
+    def test_threshold_boundary_is_exclusive(self, tmp_dir):
+        # Driven through the helper with a pinned `now`: a wall-clock version of
+        # this would flip at midnight UTC, when "30 days ago" becomes 31.
+        import calendar
+        now = calendar.timegm((2026, 3, 2, 12, 0, 0, 0, 0, 0))
+        at = self._ioc_cache(tmp_dir, stamp="2026-01-31")   # exactly 30 days
+        assert session_scan._ioc_content_age_days(at, now=now) == 30
+        over = self._ioc_cache(tmp_dir, stamp="2026-01-30")  # 31 days
+        assert session_scan._ioc_content_age_days(over, now=now) == 31
+        assert 30 == session_scan.STALE_IOC_CONTENT_DAYS  # 30 must not warn, 31 must
+
+    def test_ioc_cache_without_updated_stamp_is_silent(self, tmp_dir, monkeypatch):
+        # A legacy cache carries no stamp. The signature covers the payload, so
+        # an absent stamp is age-unknown, not tampering — it must not warn.
+        self._fresh_marker(tmp_dir, monkeypatch)
+        self._ioc_cache(tmp_dir, stamp=None)
+        assert session_scan.check_threat_db_freshness() == []
+
+    def test_unparseable_ioc_stamp_is_silent(self, tmp_dir, monkeypatch):
+        self._fresh_marker(tmp_dir, monkeypatch)
+        self._ioc_cache(tmp_dir, stamp="not-a-date")
+        assert session_scan.check_threat_db_freshness() == []
+
+    def test_future_dated_ioc_content_warns(self, tmp_dir, monkeypatch):
+        self._fresh_marker(tmp_dir, monkeypatch)
+        self._ioc_cache(tmp_dir, days_ago=-30)
+        kinds = [m.kind for m in session_scan.check_threat_db_freshness()]
+        assert "future_ioc_content" in kinds
+
+    def test_one_day_future_tolerated_as_skew(self, tmp_dir, monkeypatch):
+        self._fresh_marker(tmp_dir, monkeypatch)
+        self._ioc_cache(tmp_dir, days_ago=-1)
+        assert session_scan.check_threat_db_freshness() == []
+
+    def test_stale_content_reported_even_when_marker_missing(self, tmp_dir, monkeypatch):
+        monkeypatch.setattr(session_scan, 'BASELINE_DIR', tmp_dir)
+        monkeypatch.setattr(session_scan, 'LAST_RUN_MARKER',
+                            os.path.join(tmp_dir, ".last-refresh"))
+        self._ioc_cache(tmp_dir, days_ago=90)
+        kinds = [m.kind for m in session_scan.check_threat_db_freshness()]
+        assert "refresh_never_succeeded" in kinds
+        assert "stale_ioc_content" in kinds
+
+    def test_helper_returns_none_when_cache_absent(self, tmp_dir):
+        assert session_scan._ioc_content_age_days(
+            os.path.join(tmp_dir, "nope.json")) is None
+
+    def test_helper_accepts_full_iso_timestamp(self, tmp_dir, monkeypatch):
+        self._fresh_marker(tmp_dir, monkeypatch)
+        path = self._ioc_cache(tmp_dir, stamp="2026-01-01T00:00:00Z")
+        # timegm, not mktime: `now` is a UTC epoch, so the assertion cannot
+        # drift with the host timezone.
+        import calendar
+        now = calendar.timegm((2026, 3, 2, 12, 0, 0, 0, 0, 0))
+        assert session_scan._ioc_content_age_days(path, now=now) == 60
+
     def test_compat_alias_returns_list(self):
         result = session_scan.refresh_threat_databases
         assert callable(result)
