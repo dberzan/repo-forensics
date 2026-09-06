@@ -530,6 +530,25 @@ class TestMCPWalker:
         assert toml_rec is not None
         assert toml_rec["mcp_server_count"] == 2
 
+    def test_toml_mcp_server_count_includes_hyphenated_names(self, tmp_path):
+        codex_dir = tmp_path / ".codex"
+        codex_dir.mkdir()
+        (codex_dir / "config.toml").write_text(
+            '[mcp_servers.notion]\ncommand = "npx"\n\n'
+            '[mcp_servers.computer-use]\ncommand = "npx"\n\n'
+            '[mcp_servers.node_repl]\ncommand = "npx"\n'
+        )
+        config = load_ecosystem_roots()
+        env = {"HOME": str(tmp_path)}
+        from build_inventory import walk_mcp_surface, _resolve_env_for_ecosystem
+
+        eco_cfg = config["ecosystems"]["codex"]
+        eco_env = _resolve_env_for_ecosystem(eco_cfg, env)
+        records = walk_mcp_surface("codex", eco_cfg, eco_env)
+        toml_rec = next((r for r in records if r["path"].endswith("config.toml")), None)
+        assert toml_rec is not None
+        assert toml_rec["mcp_server_count"] == 3
+
 
 class TestPluginsWalker:
     def test_codex_plugin_list_json_enumeration(self, tmp_path, monkeypatch):

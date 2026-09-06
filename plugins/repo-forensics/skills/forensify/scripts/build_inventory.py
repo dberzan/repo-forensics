@@ -1021,7 +1021,7 @@ def _count_toml_mcp_servers(path: str) -> int:
             content = f.read()
     except OSError:
         return 0
-    return len(re.findall(r'^\s*\[mcp_servers\.\w+\]', content, re.MULTILINE))
+    return len(re.findall(r'^\s*\[mcp_servers\.[\w-]+\]', content, re.MULTILINE))
 
 
 def walk_plugins_surface(
