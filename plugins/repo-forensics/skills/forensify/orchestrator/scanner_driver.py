@@ -140,14 +140,24 @@ def cap_findings(
     Cap findings to stay within token budgets. Preserves severity ordering:
     CRITICAL > HIGH > MEDIUM > LOW > INFO. Within each severity, preserves
     first-seen order up to max_per_severity.
+
+    Severity vocabulary boundary: the scanner aggregate (aggregate_json.py)
+    emits lowercase severity strings; forensify's domain-agent prompts and
+    synthesis_presenter.py emit UPPERCASE. This function is the seam between
+    the two, so it groups and sorts on a case-normalised severity — each
+    finding's own "severity" value is returned untouched either way.
     """
     severity_order = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "INFO": 4}
+
+    def sev_key(f: Dict[str, Any]) -> int:
+        return severity_order.get(str(f.get("severity", "INFO")).upper(), 4)
+
     # sorted() not .sort() — never mutate the caller's list
-    findings = sorted(findings, key=lambda f: severity_order.get(f.get("severity", "INFO"), 4))
+    findings = sorted(findings, key=sev_key)
 
     by_sev: Dict[str, List[Dict[str, Any]]] = {}
     for f in findings:
-        sev = f.get("severity", "INFO")
+        sev = str(f.get("severity", "INFO")).upper()
         by_sev.setdefault(sev, []).append(f)
 
     capped: List[Dict[str, Any]] = []
